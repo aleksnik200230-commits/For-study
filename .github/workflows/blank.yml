@@ -1,0 +1,333 @@
+# 1. Установка и импорт библиотек
+!pip install shap xgboost lightgbm catboost openpyxl -q
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+warnings.filterwarnings('ignore')
+from sklearn.linear_model import LinearRegression, Ridge, Lasso
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from xgboost import XGBRegressor
+from lightgbm import LGBMRegressor
+from catboost import CatBoostRegressor
+
+from sklearn.model_selection import train_test_split, cross_val_score, KFold
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import shap
+
+plt.style.use('seaborn-v0_8-whitegrid')
+plt.rcParams['figure.figsize'] = (12, 8)
+plt.rcParams['font.size'] = 12
+
+# 2. ЗАГРУЗКА ДАННЫХ ИЗ EXCEL
+
+from google.colab import files
+print("Загрузите файл с данными")
+uploaded = files.upload()
+filename = list(uploaded.keys())[0]
+df = pd.read_excel(filename, engine='openpyxl')
+
+# Проверяем, что загрузилось и его вид
+print(f"\nЗагружено {len(df)} проектов")
+print(f"Колонки: {list(df.columns)}")
+print(f"Диапазон рентабельности: от {df['Рентабельность, %'].min()}% до {df['Рентабельность, %'].max()}%")
+print(f"Средняя рентабельность: {df['Рентабельность, %'].mean():.1f}%")
+print("\nПервые 5 строк:")
+df.head()
+
+# 3. ПОДГОТОВКА ДАННЫХ
+
+df_model = df.copy()
+# Добавляем производные признаки
+df_model['Задержка, мес'] = df_model['Факт. длит., мес'] - df_model['План. длит., мес']
+df_model['Регион_группа'] = df_model['Регион'].apply(lambda x: 'Москва' if x == 'Москва' else 'Другие регионы')
+# Переименовываем колонки для удобства (латиница)
+df_model = df_model.rename(columns={
+    'Тип объекта': 'object_type',
+    'Тип заказчика': 'customer_type',
+    'Регион': 'region',
+    'Код руководителя': 'manager_code',  # было 'Код рук-ля', а в файле 'Код руководителя'
+    'Цена контракта, млн ₽': 'contract_price',  # было 'Цена кон-тракта, млн ₽'
+    'План. длит., мес': 'planned_duration',
+    'Факт. длит., мес': 'actual_duration',
+    'Рентабельность, %': 'profitability',
+    'Задержка, мес': 'delay_months',
+    'Регион_группа': 'region_group'
+})
+# Выбираем признаки для модели
+feature_cols = [
+    'object_type', 'customer_type', 'region', 'manager_code',
+    'contract_price', 'planned_duration', 'delay_months'
+]
+
+X = df_model[feature_cols]
+y = df_model['profitability']
+
+print(f"\nПризнаки: {feature_cols}")
+print(f"Размер X: {X.shape}")
+print(f"Размер y: {y.shape}")
+print("\nПервые 5 строк X:")
+X.head()
+
+# 4. РАЗДЕЛЕНИЕ НА ОБУЧАЮЩУЮ И ТЕСТОВУЮ ВЫБОРКИ
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
+print(f"\nОбучающая выборка: {X_train.shape[0]} проектов")
+print(f"Тестовая выборка: {X_test.shape[0]} проектов")
+
+# 5. СОЗДАНИЕ ПАЙПЛАЙНА ДЛЯ ПРЕДОБРАБОТКИ
+
+# Определяем типы признаков
+categorical_features = ['object_type', 'customer_type', 'region', 'manager_code']
+numeric_features = ['contract_price', 'planned_duration', 'delay_months']
+preprocessor = ColumnTransformer(
+    transformers=[
+        ('num', StandardScaler(), numeric_features),
+        ('cat', OneHotEncoder(handle_unknown='ignore'), categorical_features)
+    ])
+
+# 6. ОБУЧЕНИЕ И СРАВНЕНИЕ МОДЕЛЕЙ
+# Создаем список моделей для сравнения
+models = {
+    'Linear Regression': LinearRegression(),
+    'Ridge Regression': Ridge(alpha=1.0),
+    'Lasso Regression': Lasso(alpha=0.1),
+    'Random Forest': RandomForestRegressor(n_estimators=100, random_state=42),
+    'Gradient Boosting': GradientBoostingRegressor(n_estimators=100, random_state=42),
+    'XGBoost': XGBRegressor(n_estimators=100, random_state=42, verbosity=0),
+    'LightGBM': LGBMRegressor(n_estimators=100, random_state=42, verbose=-1),
+    'CatBoost': CatBoostRegressor(n_estimators=100, random_state=42, verbose=0)
+}
+# Словарь для сохранения результатов
+results = {}
+# Обучение и оценка каждой модели
+for name, model in models.items():
+    # Создаем пайплайн с препроцессором и моделью
+    pipeline = Pipeline(steps=[
+        ('preprocessor', preprocessor),
+        ('model', model)
+    ])
+    # Обучаем на тренировочных данных
+    pipeline.fit(X_train, y_train)
+    # Предсказания на тесте
+    y_pred = pipeline.predict(X_test)
+    # Метрики
+    mae = mean_absolute_error(y_test, y_pred)
+    rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+    r2 = r2_score(y_test, y_pred)
+    # Кросс-валидация (5-fold)
+    cv_scores = cross_val_score(pipeline, X_train, y_train, cv=5, scoring='r2')
+
+    results[name] = {
+        'MAE': mae,
+        'RMSE': rmse,
+        'R2': r2,
+        'CV_mean': cv_scores.mean(),
+        'CV_std': cv_scores.std(),
+        'pipeline': pipeline
+    }
+
+    print(f"\n{name}:")
+    print(f"  MAE: {mae:.2f} п.п.")
+    print(f"  RMSE: {rmse:.2f} п.п.")
+    print(f"  R2: {r2:.3f}")
+    print(f"  CV (R2): {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")
+
+# 7. СРАВНИТЕЛЬНАЯ ТАБЛИЦА РЕЗУЛЬТАТОВ (все необходимые для анализа данные)
+
+results_df = pd.DataFrame({
+    name: {
+        'MAE': f"{res['MAE']:.2f}",
+        'RMSE': f"{res['RMSE']:.2f}",
+        'R2': f"{res['R2']:.3f}",
+        'CV (R2)': f"{res['CV_mean']:.3f} ± {res['CV_std']:.3f}"
+    }
+    for name, res in results.items()
+}).T
+
+print("\n" + "="*70)
+print("СРАВНИТЕЛЬНЫЕ РЕЗУЛЬТАТЫ МОДЕЛЕЙ")
+print("="*70)
+print(results_df)
+
+# Визуализация сравнения
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+# MAE
+mae_values = [res['MAE'] for res in results.values()]
+axes[0].barh(list(results.keys()), mae_values, color='steelblue')
+axes[0].set_xlabel('MAE, п.п.')
+axes[0].set_title('Средняя абсолютная ошибка')
+
+# RMSE
+rmse_values = [res['RMSE'] for res in results.values()]
+axes[1].barh(list(results.keys()), rmse_values, color='coral')
+axes[1].set_xlabel('RMSE, п.п.')
+axes[1].set_title('Среднеквадратичная ошибка')
+
+# R2
+r2_values = [res['R2'] for res in results.values()]
+axes[2].barh(list(results.keys()), r2_values, color='green')
+axes[2].set_xlabel('R²')
+axes[2].set_title('Коэффициент детерминации')
+axes[2].axvline(x=0, color='red', linestyle='--', alpha=0.5)
+
+plt.tight_layout()
+plt.savefig('model_comparison.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+# 8. ВЫБОР ЛУЧШЕЙ МОДЕЛИ И АНАЛИЗ ВАЖНОСТИ ПРИЗНАКОВ
+
+# Выбираем лучшую модель по R2 на кросс-валидации
+best_model_name = max(results.items(), key=lambda x: x[1]['CV_mean'])[0]
+best_pipeline = results[best_model_name]['pipeline']
+
+print(f"\n{'='*70}")
+print(f"ЛУЧШАЯ МОДЕЛЬ: {best_model_name}")
+print(f"{'='*70}")
+
+# Для моделей, поддерживающих анализ важности признаков
+if best_model_name in ['Random Forest', 'Gradient Boosting', 'XGBoost', 'LightGBM', 'CatBoost']:
+    # Получаем модель из пайплайна
+    model = best_pipeline.named_steps['model']
+
+    # Получаем названия признаков после one-hot encoding
+    feature_names = []
+    feature_names.extend(numeric_features)
+
+    # Добавляем названия для категориальных признаков
+    cat_encoder = best_pipeline.named_steps['preprocessor'].named_transformers_['cat']
+    for i, cat_feat in enumerate(categorical_features):
+        categories = cat_encoder.categories_[i]
+        for cat in categories:
+            feature_names.append(f"{cat_feat}_{cat}")
+
+    # Важность признаков
+    if hasattr(model, 'feature_importances_'):
+        importances = model.feature_importances_
+
+        # Создаем DataFrame с важностью
+        importance_df = pd.DataFrame({
+            'feature': feature_names[:len(importances)],
+            'importance': importances
+        }).sort_values('importance', ascending=False)
+
+        print("\nТОП-10 НАИБОЛЕЕ ВАЖНЫХ ПРИЗНАКОВ:")
+        print(importance_df.head(10).to_string(index=False))
+
+        # Визуализация
+        plt.figure(figsize=(12, 8))
+        top_features = importance_df.head(10)
+        plt.barh(top_features['feature'], top_features['importance'], color='teal')
+        plt.xlabel('Важность')
+        plt.title(f'Наиболее важные признаки ({best_model_name})')
+        plt.gca().invert_yaxis()
+        plt.tight_layout()
+        plt.savefig('feature_importance.png', dpi=300, bbox_inches='tight')
+        plt.show()
+
+# 9. ИНТЕРПРЕТАЦИЯ С ПОМОЩЬЮ SHAP (для лучшей модели)
+
+if best_model_name in ['XGBoost', 'LightGBM', 'CatBoost', 'Random Forest']:
+    print(f"\n{'='*70}")
+    print("SHAP-АНАЛИЗ ДЛЯ ИНТЕРПРЕТАЦИИ МОДЕЛИ")
+    print(f"{'='*70}")
+
+    # Преобразуем тестовые данные
+    X_test_processed = best_pipeline.named_steps['preprocessor'].transform(X_test)
+
+    if best_model_name == 'XGBoost':
+        explainer = shap.TreeExplainer(best_pipeline.named_steps['model'])
+        shap_values = explainer.shap_values(X_test_processed)
+    elif best_model_name in ['LightGBM', 'CatBoost', 'Random Forest']:
+        explainer = shap.TreeExplainer(best_pipeline.named_steps['model'])
+        shap_values = explainer.shap_values(X_test_processed)
+
+    # Summary plot
+    plt.figure(figsize=(12, 8))
+    shap.summary_plot(shap_values, X_test_processed, feature_names=feature_names[:X_test_processed.shape[1]], show=False)
+    plt.title(f'SHAP summary plot ({best_model_name})')
+    plt.tight_layout()
+    plt.savefig('shap_summary.png', dpi=300, bbox_inches='tight')
+    plt.show()
+
+# 10. ПРИМЕР ПРОГНОЗА ДЛЯ НОВОГО ПРОЕКТА
+
+print(f"\n{'='*70}")
+print("ПРИМЕР ПРОГНОЗА ДЛЯ НОВОГО ПРОЕКТА")
+print(f"{'='*70}")
+
+# Создаем пример нового проекта
+new_project = pd.DataFrame([{
+    'object_type': 'реставрация',
+    'customer_type': 'федеральный',
+    'region': 'Санкт-Петербург',
+    'manager_code': 1,
+    'contract_price': 120.0,
+    'planned_duration': 24,
+    'delay_months': 0  # предполагаем, что задержек не будет
+}])
+
+print("Характеристики нового проекта:")
+print(new_project.T)
+
+# Прогноз
+predicted_profit = best_pipeline.predict(new_project)[0]
+print(f"\nПрогнозируемая рентабельность: {predicted_profit:.1f}%")
+
+# Интерпретация с помощью SHAP (если доступно)
+if best_model_name in ['XGBoost', 'LightGBM', 'CatBoost', 'Random Forest']:
+    # Преобразуем новый проект
+    new_project_processed = best_pipeline.named_steps['preprocessor'].transform(new_project)
+
+    # SHAP values для одного прогноза
+    shap_values_single = explainer.shap_values(new_project_processed)
+
+    # Визуализация
+    plt.figure(figsize=(10, 6))
+    shap.waterfall_plot(
+        shap.Explanation(
+            values=shap_values_single[0],
+            base_values=explainer.expected_value if isinstance(explainer.expected_value, float) else explainer.expected_value[0],
+            data=new_project_processed[0],
+            feature_names=feature_names[:new_project_processed.shape[1]]
+        ),
+        show=False
+    )
+    plt.title(f'Интерпретация прогноза для нового проекта ({best_model_name})')
+    plt.tight_layout()
+    plt.savefig('shap_waterfall.png', dpi=300, bbox_inches='tight')
+    plt.show()
+
+# 11. СОХРАНЕНИЕ МОДЕЛИ
+
+import joblib
+
+# Сохраняем лучшую модель
+joblib.dump(best_pipeline, 'best_model.pkl')
+print(f"\nМодель сохранена как 'best_model.pkl'")
+
+# Сохраняем результаты
+results_df.to_csv('model_results.csv')
+print("Результаты сохранены в 'model_results.csv'")
+
+# Скачиваем файлы
+from google.colab import files
+files.download('best_model.pkl')
+files.download('model_results.csv')
+files.download('model_comparison.png')
+files.download('feature_importance.png')
+if 'shap_summary.png' in locals():
+    files.download('shap_summary.png')
+if 'shap_waterfall.png' in locals():
+    files.download('shap_waterfall.png')
+
+print("\n Все файлы сохранены и скачаны!")
+
